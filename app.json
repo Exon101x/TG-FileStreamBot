@@ -35,7 +35,7 @@
             "required": false
         },
         "USE_SESSION_FILE": {
-            "description": "Use session files for worker client(s). This speeds up the worker bot startups. default to false",
+            "description": "Use session files for worker client(s). This speeds up the worker bot startups. default to true",
             "required": false
         },
         "USER_SESSION": {

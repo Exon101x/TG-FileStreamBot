@@ -7,8 +7,14 @@ import (
 	"EverythingSuckz/fsb/internal/routes"
 	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
+	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -36,12 +42,12 @@ func runApp(cmd *cobra.Command, args []string) {
 	mainLogger := log.Named("Main")
 	mainLogger.Info("Starting server")
 	router := getRouter(log)
+	cache.InitCache(log)
 
 	mainBot, err := bot.StartClient(log)
 	if err != nil {
 		log.Sugar().Fatalf("Failed to start main bot: %v", err)
 	}
-	cache.InitCache(log)
 	workers, err := bot.StartWorkers(log)
 	if err != nil {
 		log.Sugar().Fatalf("Failed to start workers: %v", err)
@@ -51,9 +57,47 @@ func runApp(cmd *cobra.Command, args []string) {
 	mainLogger.Info("Server started", zap.Int("port", config.ValueOf.Port))
 	mainLogger.Info("File Stream Bot", zap.String("version", versionString))
 	mainLogger.Sugar().Infof("Server is running at %s", config.ValueOf.Host)
-	err = router.Run(fmt.Sprintf(":%d", config.ValueOf.Port))
+
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", config.ValueOf.Port))
 	if err != nil {
 		mainLogger.Sugar().Fatalf("Server failed to start: %v", err)
+	}
+	server := &http.Server{
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	serverErr := make(chan error, 1)
+	go func() {
+		serverErr <- server.Serve(listener)
+	}()
+
+	if config.ValueOf.UsePublicIP && config.ValueOf.PublicIP != "" {
+		publicPort := config.ValueOf.PublicPort()
+		if !config.CheckPortAccessible(config.ValueOf.PublicIP, publicPort) {
+			mainLogger.Warn("Public IP port check failed; check firewall or NAT",
+				zap.String("ip", config.ValueOf.PublicIP),
+				zap.Int("port", publicPort),
+			)
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	select {
+	case err := <-serverErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			mainLogger.Sugar().Fatalf("Server failed: %v", err)
+		}
+	case <-ctx.Done():
+		mainLogger.Info("Shutting down server")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			mainLogger.Warn("Server shutdown failed", zap.Error(err))
+		}
+		mainBot.Stop()
+		_ = utils.Logger.Sync()
 	}
 }
 

@@ -46,49 +46,66 @@ func (w *BotWorkers) Init(log *zap.Logger) {
 }
 
 func (w *BotWorkers) AddDefaultClient(client *gotgproto.Client, self *tg.User) {
+	w.mut.Lock()
+	defer w.mut.Unlock()
 	if w.Bots == nil {
 		w.Bots = make([]*Worker, 0)
 	}
-	w.incStarting()
+	w.starting++
 	w.Bots = append(w.Bots, &Worker{
 		Client: client,
 		ID:     w.starting,
 		Self:   self,
 		log:    w.log,
 	})
-	w.log.Sugar().Info("Default bot loaded")
+	if w.log != nil {
+		w.log.Sugar().Info("Default bot loaded")
+	}
 }
 
-func (w *BotWorkers) incStarting() {
-	w.mut.Lock()
-	defer w.mut.Unlock()
-	w.starting++
-}
-
-func (w *BotWorkers) Add(token string) (err error) {
-	w.incStarting()
-	var botID int = w.starting
-	client, err := startWorker(w.log, token, botID)
+func (w *BotWorkers) Add(ctx context.Context, token string, id int) error {
+	client, err := startWorker(w.log, token, id)
 	if err != nil {
 		return err
 	}
-	w.log.Sugar().Infof("Bot @%s loaded with ID %d", client.Self.Username, botID)
+	if ctx.Err() != nil {
+		client.Stop()
+		return ctx.Err()
+	}
+	w.mut.Lock()
+	if ctx.Err() != nil {
+		w.mut.Unlock()
+		client.Stop()
+		return ctx.Err()
+	}
+	if id > w.starting {
+		w.starting = id
+	}
 	w.Bots = append(w.Bots, &Worker{
 		Client: client,
-		ID:     botID,
+		ID:     id,
 		Self:   client.Self,
 		log:    w.log,
 	})
+	w.mut.Unlock()
+	if w.log != nil {
+		w.log.Sugar().Infof("Bot @%s loaded with ID %d", client.Self.Username, id)
+	}
 	return nil
 }
 
 func GetNextWorker() *Worker {
 	Workers.mut.Lock()
 	defer Workers.mut.Unlock()
-	index := (Workers.index + 1) % len(Workers.Bots)
-	Workers.index = index
+	if len(Workers.Bots) == 0 {
+		return nil
+	}
+	index := Workers.index % len(Workers.Bots)
 	worker := Workers.Bots[index]
-	Workers.log.Sugar().Debugf("Using worker %d", worker.ID)
+	Workers.index = (index + 1) % len(Workers.Bots)
+	if worker != nil && Workers.log != nil {
+		Workers.log.Sugar().Debugf("Using worker %d", worker.ID)
+	}
 	return worker
 }
 
@@ -122,10 +139,9 @@ func StartWorkers(log *zap.Logger) (*BotWorkers, error) {
 			defer cancel()
 
 			done := make(chan error, 1)
-			go func() {
-				err := Workers.Add(config.ValueOf.MultiTokens[i])
-				done <- err
-			}()
+			go func(index int) {
+				done <- Workers.Add(ctx, config.ValueOf.MultiTokens[index], index+1)
+			}(i)
 
 			select {
 			case err := <-done:
@@ -135,13 +151,17 @@ func StartWorkers(log *zap.Logger) (*BotWorkers, error) {
 					atomic.AddInt32(&successfulStarts, 1)
 				}
 			case <-ctx.Done():
+				cancel()
 				Workers.log.Error("Timed out starting worker", zap.Int("index", i))
 			}
 		}(i)
 	}
 
-	wg.Wait() // Wait for all goroutines to finish
+	wg.Wait()
 	Workers.log.Sugar().Infof("Successfully started %d/%d bots", successfulStarts, totalBots)
+	if successfulStarts == 0 {
+		return Workers, fmt.Errorf("failed to start any worker bots (%d configured)", totalBots)
+	}
 	return Workers, nil
 }
 

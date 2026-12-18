@@ -9,7 +9,10 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-var Logger *zap.Logger
+var (
+	Logger         *zap.Logger
+	currentLogFile *lumberjack.Logger
+)
 
 func InitLogger(debugMode bool) {
 	customTimeEncoder := func(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
@@ -28,13 +31,17 @@ func InitLogger(debugMode bool) {
 	fileEncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
 	fileEncoder := zapcore.NewJSONEncoder(fileEncoderConfig)
 
-	fileWriter := zapcore.AddSync(&lumberjack.Logger{
+	if currentLogFile != nil {
+		_ = currentLogFile.Close()
+	}
+	currentLogFile = &lumberjack.Logger{
 		Filename:   "logs/app.log",
 		MaxSize:    10,
 		MaxBackups: 3,
 		MaxAge:     7,
 		Compress:   true,
-	})
+	}
+	fileWriter := zapcore.AddSync(currentLogFile)
 
 	var consoleLevel zapcore.Level
 	if debugMode {

@@ -2,15 +2,17 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 	"github.com/kelseyhightower/envconfig"
@@ -28,6 +30,10 @@ func (au *allowedUsers) Decode(value string) error {
 	}
 	ids := strings.Split(string(value), ",")
 	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
 		idInt, err := strconv.ParseInt(id, 10, 64)
 		if err != nil {
 			return err
@@ -44,13 +50,18 @@ type config struct {
 	LogChannelID   int64        `envconfig:"LOG_CHANNEL" required:"true"`
 	Dev            bool         `envconfig:"DEV" default:"false"`
 	Port           int          `envconfig:"PORT" default:"8080"`
+	HostPort       int          `envconfig:"HOST_PORT"`
 	Host           string       `envconfig:"HOST" default:""`
 	HashLength     int          `envconfig:"HASH_LENGTH" default:"6"`
+	HashSecret     string       `envconfig:"HASH_SECRET"`
 	UseSessionFile bool         `envconfig:"USE_SESSION_FILE" default:"true"`
 	UserSession    string       `envconfig:"USER_SESSION"`
 	UsePublicIP    bool         `envconfig:"USE_PUBLIC_IP" default:"false"`
 	AllowedUsers   allowedUsers `envconfig:"ALLOWED_USERS"`
 	MultiTokens    []string
+
+	// PublicIP is the public IP fetched at startup when UsePublicIP is true.
+	PublicIP string
 
 	// stream specific config
 	StreamConcurrency int `envconfig:"STREAM_CONCURRENCY" default:"4"`
@@ -59,7 +70,10 @@ type config struct {
 	StreamMaxRetries  int `envconfig:"STREAM_MAX_RETRIES" default:"3"`
 }
 
-var botTokenRegex = regexp.MustCompile(`MULTI\_TOKEN\d+=(.*)`)
+var (
+	botTokenRegex   = regexp.MustCompile(`^MULTI_TOKEN(\d+)=(.*)$`)
+	requiredTimeout = 10 * time.Second
+)
 
 func (c *config) loadFromEnvFile(log *zap.Logger) {
 	envPath := filepath.Clean("fsb.env")
@@ -78,90 +92,107 @@ func (c *config) loadFromEnvFile(log *zap.Logger) {
 }
 
 func SetFlagsFromConfig(cmd *cobra.Command) {
-	cmd.Flags().Int32("api-id", ValueOf.ApiID, "Telegram API ID")
-	cmd.Flags().String("api-hash", ValueOf.ApiHash, "Telegram API Hash")
-	cmd.Flags().String("bot-token", ValueOf.BotToken, "Telegram Bot Token")
-	cmd.Flags().Int64("log-channel", ValueOf.LogChannelID, "Telegram Log Channel ID")
-	cmd.Flags().Bool("dev", ValueOf.Dev, "Enable development mode")
-	cmd.Flags().IntP("port", "p", ValueOf.Port, "Server port")
-	cmd.Flags().String("host", ValueOf.Host, "Server host that will be included in links")
-	cmd.Flags().Int("hash-length", ValueOf.HashLength, "Hash length in links")
-	cmd.Flags().Bool("use-session-file", ValueOf.UseSessionFile, "Use session files")
-	cmd.Flags().String("user-session", ValueOf.UserSession, "Pyrogram user session")
-	cmd.Flags().Bool("use-public-ip", ValueOf.UsePublicIP, "Use public IP instead of local IP")
-	cmd.Flags().String("multi-token-txt-file", "", "Multi token txt file (Not implemented)")
-	cmd.Flags().Int("stream-concurrency", ValueOf.StreamConcurrency, "Number of parallel block fetches")
-	cmd.Flags().Int("stream-buffer-count", ValueOf.StreamBufferCount, "Number of blocks to prefetch")
-	cmd.Flags().Int("stream-timeout-sec", ValueOf.StreamTimeoutSec, "Maximum time to wait for a single block (in seconds)")
-	cmd.Flags().Int("stream-max-retries", ValueOf.StreamMaxRetries, "Number of retry attempts for failed fetches")
+	cmd.Flags().Int32("api-id", 0, "Telegram API ID")
+	cmd.Flags().String("api-hash", "", "Telegram API Hash")
+	cmd.Flags().String("bot-token", "", "Telegram Bot Token")
+	cmd.Flags().Int64("log-channel", 0, "Telegram Log Channel ID")
+	cmd.Flags().Bool("dev", false, "Enable development mode")
+	cmd.Flags().IntP("port", "p", 8080, "Server port")
+	cmd.Flags().String("host", "", "Server host that will be included in links")
+	cmd.Flags().Int("hash-length", 6, "Hash length in links")
+	cmd.Flags().Bool("use-session-file", true, "Use session files")
+	cmd.Flags().String("user-session", "", "Pyrogram user session")
+	cmd.Flags().Bool("use-public-ip", false, "Use public IP instead of local IP")
+	cmd.Flags().String("multi-token-txt-file", "", "Multi token txt file (not implemented; ignored)")
+	cmd.Flags().Int("stream-concurrency", 4, "Number of parallel block fetches")
+	cmd.Flags().Int("stream-buffer-count", 8, "Number of blocks to prefetch")
+	cmd.Flags().Int("stream-timeout-sec", 30, "Maximum time to wait for a single block (in seconds)")
+	cmd.Flags().Int("stream-max-retries", 3, "Number of retry attempts for failed fetches")
 }
 
 func (c *config) loadConfigFromArgs(log *zap.Logger, cmd *cobra.Command) {
-	apiID, _ := cmd.Flags().GetInt32("api-id")
-	if apiID != 0 {
-		os.Setenv("API_ID", strconv.Itoa(int(apiID)))
+	setString := func(flagName, envName string) {
+		if !cmd.Flags().Changed(flagName) {
+			return
+		}
+		value, err := cmd.Flags().GetString(flagName)
+		if err != nil {
+			log.Warn("Failed to read flag", zap.String("flag", flagName), zap.Error(err))
+			return
+		}
+		os.Setenv(envName, value)
 	}
-	apiHash, _ := cmd.Flags().GetString("api-hash")
-	if apiHash != "" {
-		os.Setenv("API_HASH", apiHash)
+	setBool := func(flagName, envName string) {
+		if !cmd.Flags().Changed(flagName) {
+			return
+		}
+		value, err := cmd.Flags().GetBool(flagName)
+		if err != nil {
+			log.Warn("Failed to read flag", zap.String("flag", flagName), zap.Error(err))
+			return
+		}
+		os.Setenv(envName, strconv.FormatBool(value))
 	}
-	botToken, _ := cmd.Flags().GetString("bot-token")
-	if botToken != "" {
-		os.Setenv("BOT_TOKEN", botToken)
+	setInt := func(flagName, envName string) {
+		if !cmd.Flags().Changed(flagName) {
+			return
+		}
+		value, err := cmd.Flags().GetInt(flagName)
+		if err != nil {
+			log.Warn("Failed to read flag", zap.String("flag", flagName), zap.Error(err))
+			return
+		}
+		os.Setenv(envName, strconv.Itoa(value))
 	}
-	logChannelID, _ := cmd.Flags().GetString("log-channel")
-	if logChannelID != "" {
-		os.Setenv("LOG_CHANNEL", logChannelID)
+	setInt32 := func(flagName, envName string) {
+		if !cmd.Flags().Changed(flagName) {
+			return
+		}
+		value, err := cmd.Flags().GetInt32(flagName)
+		if err != nil {
+			log.Warn("Failed to read flag", zap.String("flag", flagName), zap.Error(err))
+			return
+		}
+		os.Setenv(envName, strconv.Itoa(int(value)))
 	}
-	dev, _ := cmd.Flags().GetBool("dev")
-	if dev {
-		os.Setenv("DEV", strconv.FormatBool(dev))
+	setInt64 := func(flagName, envName string) {
+		if !cmd.Flags().Changed(flagName) {
+			return
+		}
+		value, err := cmd.Flags().GetInt64(flagName)
+		if err != nil {
+			log.Warn("Failed to read flag", zap.String("flag", flagName), zap.Error(err))
+			return
+		}
+		os.Setenv(envName, strconv.FormatInt(value, 10))
 	}
-	port, _ := cmd.Flags().GetInt("port")
-	if port != 0 {
-		os.Setenv("PORT", strconv.Itoa(port))
+
+	setInt32("api-id", "API_ID")
+	setString("api-hash", "API_HASH")
+	setString("bot-token", "BOT_TOKEN")
+	setInt64("log-channel", "LOG_CHANNEL")
+	setBool("dev", "DEV")
+	setInt("port", "PORT")
+	setString("host", "HOST")
+	setInt("hash-length", "HASH_LENGTH")
+	setBool("use-session-file", "USE_SESSION_FILE")
+	setString("user-session", "USER_SESSION")
+	setBool("use-public-ip", "USE_PUBLIC_IP")
+	if cmd.Flags().Changed("multi-token-txt-file") {
+		log.Warn("--multi-token-txt-file is not implemented and is ignored")
 	}
-	host, _ := cmd.Flags().GetString("host")
-	if host != "" {
-		os.Setenv("HOST", host)
+	setInt("stream-concurrency", "STREAM_CONCURRENCY")
+	setInt("stream-buffer-count", "STREAM_BUFFER_COUNT")
+	setInt("stream-timeout-sec", "STREAM_TIMEOUT_SEC")
+	setInt("stream-max-retries", "STREAM_MAX_RETRIES")
+}
+
+// PublicPort returns the port clients use when the host port differs from the listen port.
+func (c *config) PublicPort() int {
+	if c.HostPort > 0 {
+		return c.HostPort
 	}
-	hashLength, _ := cmd.Flags().GetInt("hash-length")
-	if hashLength != 0 {
-		os.Setenv("HASH_LENGTH", strconv.Itoa(hashLength))
-	}
-	useSessionFile, _ := cmd.Flags().GetBool("use-session-file")
-	if useSessionFile {
-		os.Setenv("USE_SESSION_FILE", strconv.FormatBool(useSessionFile))
-	}
-	userSession, _ := cmd.Flags().GetString("user-session")
-	if userSession != "" {
-		os.Setenv("USER_SESSION", userSession)
-	}
-	usePublicIP, _ := cmd.Flags().GetBool("use-public-ip")
-	if usePublicIP {
-		os.Setenv("USE_PUBLIC_IP", strconv.FormatBool(usePublicIP))
-	}
-	multiTokens, _ := cmd.Flags().GetString("multi-token-txt-file")
-	if multiTokens != "" {
-		os.Setenv("MULTI_TOKEN_TXT_FILE", multiTokens)
-		// TODO: Add support for importing tokens from a separate file
-	}
-	streamConcurrency, _ := cmd.Flags().GetInt("stream-concurrency")
-	if streamConcurrency != 0 {
-		os.Setenv("STREAM_CONCURRENCY", strconv.Itoa(streamConcurrency))
-	}
-	streamBufferCount, _ := cmd.Flags().GetInt("stream-buffer-count")
-	if streamBufferCount != 0 {
-		os.Setenv("STREAM_BUFFER_COUNT", strconv.Itoa(streamBufferCount))
-	}
-	streamTimeoutSec, _ := cmd.Flags().GetInt("stream-timeout-sec")
-	if streamTimeoutSec != 0 {
-		os.Setenv("STREAM_TIMEOUT_SEC", strconv.Itoa(streamTimeoutSec))
-	}
-	streamMaxRetries, _ := cmd.Flags().GetInt("stream-max-retries")
-	if streamMaxRetries != 0 {
-		os.Setenv("STREAM_MAX_RETRIES", strconv.Itoa(streamMaxRetries))
-	}
+	return c.Port
 }
 
 func (c *config) setupEnvVars(log *zap.Logger, cmd *cobra.Command) {
@@ -171,38 +202,63 @@ func (c *config) setupEnvVars(log *zap.Logger, cmd *cobra.Command) {
 	if err != nil {
 		log.Fatal("Error while parsing env variables", zap.Error(err))
 	}
-	var ipBlocked bool
-	ip, err := getIP(c.UsePublicIP)
-	if err != nil {
-		log.Error("Error while getting IP", zap.Error(err))
-		ipBlocked = true
+	ip, ipErr := getIP(c.UsePublicIP)
+	if ipErr != nil {
+		log.Error("Error while getting IP", zap.Error(ipErr))
 	}
 	if c.Host == "" {
-		c.Host = "http://" + ip + ":" + strconv.Itoa(c.Port)
+		c.Host = "http://" + net.JoinHostPort(ip, strconv.Itoa(c.PublicPort()))
 		if c.UsePublicIP {
-			if ipBlocked {
+			if ipErr != nil {
 				log.Sugar().Warn("Can't get public IP, using local IP")
 			} else {
+				c.PublicIP = ip
 				log.Sugar().Warn("You are using a public IP, please be aware of the security risks while exposing your IP to the internet.")
 				log.Sugar().Warn("Use 'HOST' variable to set a domain name")
 			}
 		}
 		log.Sugar().Info("HOST not set, automatically set to " + c.Host)
+	} else if c.UsePublicIP && ipErr == nil {
+		c.PublicIP = ip
 	}
-	val := reflect.ValueOf(c).Elem()
+
+	type tokenEntry struct {
+		index int
+		token string
+	}
+	var entries []tokenEntry
 	for _, env := range os.Environ() {
-		if strings.HasPrefix(env, "MULTI_TOKEN") {
-			c.MultiTokens = append(c.MultiTokens, botTokenRegex.FindStringSubmatch(env)[1])
+		match := botTokenRegex.FindStringSubmatch(env)
+		if match == nil {
+			continue
 		}
+		token := strings.TrimSpace(match[2])
+		if token == "" {
+			continue
+		}
+		index, err := strconv.Atoi(match[1])
+		if err != nil {
+			continue
+		}
+		entries = append(entries, tokenEntry{index: index, token: token})
 	}
-	val.FieldByName("MultiTokens").Set(reflect.ValueOf(c.MultiTokens))
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].index == entries[j].index {
+			return entries[i].token < entries[j].token
+		}
+		return entries[i].index < entries[j].index
+	})
+	c.MultiTokens = make([]string, 0, len(entries))
+	for _, entry := range entries {
+		c.MultiTokens = append(c.MultiTokens, entry.token)
+	}
 }
 
 func Load(log *zap.Logger, cmd *cobra.Command) {
 	log = log.Named("Config")
 	defer log.Info("Loaded config")
 	ValueOf.setupEnvVars(log, cmd)
-	ValueOf.LogChannelID = int64(stripInt(log, int(ValueOf.LogChannelID)))
+	ValueOf.LogChannelID = normalizeLogChannelID(log, ValueOf.LogChannelID)
 	if ValueOf.HashLength == 0 {
 		log.Sugar().Info("HASH_LENGTH can't be 0, defaulting to 6")
 		ValueOf.HashLength = 6
@@ -241,11 +297,11 @@ func getIP(public bool) (string, error) {
 	} else {
 		ip, err = getInternalIP()
 	}
-	if ip == "" {
-		ip = "localhost"
-	}
 	if err != nil {
 		return "localhost", err
+	}
+	if ip == "" {
+		return "localhost", nil
 	}
 	return ip, nil
 }
@@ -257,28 +313,36 @@ func getInternalIP() (string, error) {
 		return "", errors.New("no internet connection")
 	}
 	defer conn.Close()
-	localAddr := conn.LocalAddr().(*net.UDPAddr)
+	localAddr, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		return "", errors.New("unexpected local address type")
+	}
 	return localAddr.IP.String(), nil
 }
 
 func GetPublicIP() (string, error) {
-	resp, err := http.Get("https://api.ipify.org?format=text")
+	client := &http.Client{Timeout: requiredTimeout}
+	resp, err := client.Get("https://api.ipify.org?format=text")
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	ip, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("public IP service returned status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256))
 	if err != nil {
 		return "", err
 	}
-	if !checkIfIpAccessible(string(ip)) {
-		return string(ip), errors.New("PORT is blocked by firewall")
+	ip := strings.TrimSpace(string(body))
+	if net.ParseIP(ip) == nil {
+		return "", errors.New("invalid public IP response")
 	}
-	return string(ip), nil
+	return ip, nil
 }
 
-func checkIfIpAccessible(ip string) bool {
-	conn, err := net.Dial("tcp", ip+":80")
+func CheckPortAccessible(ip string, port int) bool {
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(port)), 3*time.Second)
 	if err != nil {
 		return false
 	}
@@ -286,20 +350,17 @@ func checkIfIpAccessible(ip string) bool {
 	return true
 }
 
-func stripInt(log *zap.Logger, a int) int {
-	strA := strconv.Itoa(abs(a))
-	lastDigits := strings.Replace(strA, "100", "", 1)
-	result, err := strconv.Atoi(lastDigits)
-	if err != nil {
-		log.Sugar().Fatalln(err)
-		return 0
+func normalizeLogChannelID(log *zap.Logger, id int64) int64 {
+	if id >= 0 {
+		return id
 	}
-	return result
-}
-
-func abs(x int) int {
-	if x < 0 {
-		return -x
+	raw := strconv.FormatInt(id, 10)
+	if strings.HasPrefix(raw, "-100") && len(raw) > 4 {
+		channelID, err := strconv.ParseInt(raw[4:], 10, 64)
+		if err == nil {
+			return channelID
+		}
 	}
-	return x
+	log.Warn("LOG_CHANNEL is negative but has no -100 channel prefix", zap.Int64("log_channel", id))
+	return id
 }

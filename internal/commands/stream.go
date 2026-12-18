@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"EverythingSuckz/fsb/config"
@@ -17,7 +18,7 @@ import (
 )
 
 func (m *command) LoadStream(dispatcher dispatcher.Dispatcher) {
-	log := m.log.Named("start")
+	log := m.log.Named("stream")
 	defer log.Sugar().Info("Loaded")
 	dispatcher.AddHandler(
 		handlers.NewMessage(nil, sendLink),
@@ -25,19 +26,24 @@ func (m *command) LoadStream(dispatcher dispatcher.Dispatcher) {
 }
 
 func supportedMediaFilter(m *types.Message) (bool, error) {
-	if not := m.Media == nil; not {
+	if m == nil || m.Media == nil {
 		return false, dispatcher.EndGroups
 	}
 	switch m.Media.(type) {
-	case *tg.MessageMediaDocument:
+	case *tg.MessageMediaDocument, *tg.MessageMediaPhoto:
 		return true, nil
-	case *tg.MessageMediaPhoto:
-		return true, nil
-	case tg.MessageMediaClass:
-		return false, dispatcher.EndGroups
 	default:
 		return false, nil
 	}
+}
+
+func isLocalHost(link string) bool {
+	parsed, err := url.Parse(link)
+	if err != nil {
+		return false
+	}
+	host := parsed.Hostname()
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 func sendLink(ctx *ext.Context, u *ext.Update) error {
@@ -58,39 +64,35 @@ func sendLink(ctx *ext.Context, u *ext.Update) error {
 		ctx.Reply(u, ext.ReplyTextString("Sorry, this message type is unsupported."), nil)
 		return dispatcher.EndGroups
 	}
-	update, err := utils.ForwardMessages(ctx, chatId, config.ValueOf.LogChannelID, u.EffectiveMessage.ID)
+	updates, err := utils.ForwardMessages(ctx, chatId, config.ValueOf.LogChannelID, u.EffectiveMessage.ID)
 	if err != nil {
 		utils.Logger.Sugar().Error(err)
 		ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
 		return dispatcher.EndGroups
 	}
-	if len(update.Updates) < 2 {
+	var messageID int
+	var forwardedMsg *tg.Message
+	for _, update := range updates {
+		if newMsg, ok := update.(*tg.UpdateNewChannelMessage); ok {
+			if msg, ok := newMsg.Message.(*tg.Message); ok {
+				forwardedMsg = msg
+				messageID = msg.ID
+				break
+			}
+		}
+	}
+	if forwardedMsg == nil || messageID == 0 {
 		ctx.Reply(u, ext.ReplyTextString("Error - unexpected update structure from Telegram"), nil)
 		return dispatcher.EndGroups
 	}
-	msgIDUpdate, ok := update.Updates[0].(*tg.UpdateMessageID)
-	if !ok {
-		ctx.Reply(u, ext.ReplyTextString("Error - unexpected update type"), nil)
-		return dispatcher.EndGroups
-	}
-	messageID := msgIDUpdate.ID
-	newMsg, ok := update.Updates[1].(*tg.UpdateNewChannelMessage)
-	if !ok {
-		ctx.Reply(u, ext.ReplyTextString("Error - unexpected channel message update"), nil)
-		return dispatcher.EndGroups
-	}
-	msg, ok := newMsg.Message.(*tg.Message)
-	if !ok {
-		ctx.Reply(u, ext.ReplyTextString("Error - unexpected message type"), nil)
-		return dispatcher.EndGroups
-	}
-	doc := msg.Media
+	doc := forwardedMsg.Media
 	file, err := utils.FileFromMedia(doc)
 	if err != nil {
 		ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
 		return dispatcher.EndGroups
 	}
 	fullHash := utils.PackFile(
+		messageID,
 		file.FileName,
 		file.FileSize,
 		file.MimeType,
@@ -116,7 +118,7 @@ func sendLink(ctx *ext.Context, u *ext.Update) error {
 	markup := &tg.ReplyInlineMarkup{
 		Rows: []tg.KeyboardButtonRow{row},
 	}
-	if strings.Contains(link, "http://localhost") {
+	if isLocalHost(link) {
 		_, err = ctx.Reply(u, ext.ReplyTextStyledText(text), &ext.ReplyOpts{
 			NoWebpage:        false,
 			ReplyToMessageId: u.EffectiveMessage.ID,

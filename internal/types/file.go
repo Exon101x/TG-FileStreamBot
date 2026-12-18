@@ -1,10 +1,10 @@
 package types
 
 import (
-	"crypto/md5"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
-	"reflect"
-	"strconv"
 
 	"github.com/gotd/td/tg"
 )
@@ -15,30 +15,37 @@ type File struct {
 	FileName string
 	MimeType string
 	ID       int64
+	IsPhoto  bool
 }
 
 type HashableFileStruct struct {
-	FileName string
-	FileSize int64
-	MimeType string
-	FileID   int64
+	MessageID int
+	FileName  string
+	FileSize  int64
+	MimeType  string
+	FileID    int64
 }
 
-func (f *HashableFileStruct) Pack() string {
-	hasher := md5.New()
-	val := reflect.ValueOf(*f)
-	for i := 0; i < val.NumField(); i++ {
-		field := val.Field(i)
+func (f *HashableFileStruct) Pack(key []byte) string {
+	hasher := hmac.New(sha256.New, key)
 
-		var fieldValue []byte
-		switch field.Kind() {
-		case reflect.String:
-			fieldValue = []byte(field.String())
-		case reflect.Int64:
-			fieldValue = []byte(strconv.FormatInt(field.Int(), 10))
-		}
-
-		hasher.Write(fieldValue)
+	writeString := func(value string) {
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(value)))
+		hasher.Write(length[:])
+		hasher.Write([]byte(value))
 	}
+	writeInt64 := func(value int64) {
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], uint64(value))
+		hasher.Write(buf[:])
+	}
+
+	writeInt64(int64(f.MessageID))
+	writeString(f.FileName)
+	writeInt64(f.FileSize)
+	writeString(f.MimeType)
+	writeInt64(f.FileID)
+
 	return hex.EncodeToString(hasher.Sum(nil))
 }

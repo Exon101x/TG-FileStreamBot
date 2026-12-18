@@ -5,11 +5,16 @@ import (
 	"EverythingSuckz/fsb/internal/stream"
 	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
 
+	"github.com/celestix/gotgproto"
 	"github.com/gotd/td/tg"
 	range_parser "github.com/quantumsheep/range-parser"
 	"go.uber.org/zap"
@@ -19,20 +24,72 @@ import (
 
 var log *zap.Logger
 
+const (
+	photoChunkSize = 1024 * 1024
+	maxPhotoSize   = 20 * 1024 * 1024
+)
+
 func (e *allRoutes) LoadHome(r *Route) {
 	log = e.log.Named("Stream")
 	defer log.Info("Loaded stream route")
 	r.Engine.GET("/stream/:messageID", getStreamRoute)
 }
 
+func contentDisposition(disposition, filename string) string {
+	if filename == "" {
+		return disposition
+	}
+	value := mime.FormatMediaType(disposition, map[string]string{"filename": filename})
+	if value == "" {
+		return disposition
+	}
+	return value
+}
+
+func downloadPhoto(ctx context.Context, client *gotgproto.Client, location tg.InputFileLocationClass) ([]byte, error) {
+	var data bytes.Buffer
+	for offset := int64(0); ; {
+		res, err := client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
+			Location: location,
+			Offset:   offset,
+			Limit:    photoChunkSize,
+		})
+		if err != nil {
+			return nil, err
+		}
+		result, ok := res.(*tg.UploadFile)
+		if !ok {
+			return nil, fmt.Errorf("unexpected photo response type %T", res)
+		}
+		chunk := result.GetBytes()
+		if len(chunk) == 0 {
+			break
+		}
+		data.Write(chunk)
+		if data.Len() > maxPhotoSize {
+			return nil, fmt.Errorf("photo is larger than %d bytes", maxPhotoSize)
+		}
+		offset += int64(len(chunk))
+		if len(chunk) < photoChunkSize {
+			break
+		}
+	}
+	return data.Bytes(), nil
+}
+
 func getStreamRoute(ctx *gin.Context) {
 	w := ctx.Writer
 	r := ctx.Request
 
+	if !allowStreamRequest(r.RemoteAddr) {
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	}
+
 	messageIDParm := ctx.Param("messageID")
 	messageID, err := strconv.Atoi(messageIDParm)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if err != nil || messageID <= 0 {
+		http.Error(w, "invalid messageID", http.StatusBadRequest)
 		return
 	}
 
@@ -41,11 +98,19 @@ func getStreamRoute(ctx *gin.Context) {
 		http.Error(w, "missing hash param", http.StatusBadRequest)
 		return
 	}
+	if !utils.IsValidHash(authHash) {
+		http.Error(w, "invalid hash", http.StatusBadRequest)
+		return
+	}
 
 	worker := bot.GetNextWorker()
+	if worker == nil {
+		http.Error(w, "no worker available", http.StatusServiceUnavailable)
+		return
+	}
 
 	file, err := utils.TimeFuncWithResult(log, "FileFromMessage", func() (*types.File, error) {
-		return utils.FileFromMessage(ctx, worker.Client, messageID)
+		return utils.FileFromMessage(r.Context(), worker.Client, messageID)
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -53,6 +118,7 @@ func getStreamRoute(ctx *gin.Context) {
 	}
 
 	expectedHash := utils.PackFile(
+		messageID,
 		file.FileName,
 		file.FileSize,
 		file.MimeType,
@@ -64,79 +130,100 @@ func getStreamRoute(ctx *gin.Context) {
 	}
 
 	// for photo messages
-	if file.FileSize == 0 {
-		res, err := worker.Client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
-			Location: file.Location,
-			Offset:   0,
-			Limit:    1024 * 1024,
-		})
+	if file.IsPhoto {
+		fileBytes, err := downloadPhoto(r.Context(), worker.Client, file.Location)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			log.Error("Failed to download photo", zap.Error(err))
+			http.Error(w, "failed to download photo", http.StatusInternalServerError)
 			return
 		}
-		result, ok := res.(*tg.UploadFile)
-		if !ok {
-			http.Error(w, "unexpected response", http.StatusInternalServerError)
+		mimeType := file.MimeType
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		ctx.Header("Content-Type", mimeType)
+		ctx.Header("Content-Disposition", contentDisposition("inline", file.FileName))
+		ctx.Header("Content-Length", strconv.Itoa(len(fileBytes)))
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
 			return
 		}
-		fileBytes := result.GetBytes()
-		ctx.Header("Content-Disposition", fmt.Sprintf("inline; filename=\"%s\"", file.FileName))
-		if r.Method != "HEAD" {
-			ctx.Data(http.StatusOK, file.MimeType, fileBytes)
-		}
+		ctx.Data(http.StatusOK, mimeType, fileBytes)
 		return
 	}
 
-	ctx.Header("Accept-Ranges", "bytes")
-	var start, end int64
-	rangeHeader := r.Header.Get("Range")
+	if file.FileSize <= 0 {
+		http.Error(w, "file is empty", http.StatusBadRequest)
+		return
+	}
 
+	var start, end int64
+	status := http.StatusOK
+	rangeHeader := r.Header.Get("Range")
 	if rangeHeader == "" {
 		start = 0
 		end = file.FileSize - 1
-		w.WriteHeader(http.StatusOK)
 	} else {
-		ranges, err := range_parser.Parse(file.FileSize, r.Header.Get("Range"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		ranges, err := range_parser.Parse(file.FileSize, rangeHeader)
+		if err != nil || len(ranges) == 0 {
+			http.Error(w, "invalid range", http.StatusBadRequest)
 			return
 		}
 		start = ranges[0].Start
 		end = ranges[0].End
-		ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, file.FileSize))
-		log.Info("Content-Range", zap.Int64("start", start), zap.Int64("end", end), zap.Int64("fileSize", file.FileSize))
-		w.WriteHeader(http.StatusPartialContent)
+		status = http.StatusPartialContent
+	}
+	if start < 0 || end < start || end >= file.FileSize {
+		http.Error(w, "invalid range", http.StatusBadRequest)
+		return
 	}
 
 	contentLength := end - start + 1
 	mimeType := file.MimeType
-
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
 
-	ctx.Header("Content-Type", mimeType)
-	ctx.Header("Content-Length", strconv.FormatInt(contentLength, 10))
-
 	disposition := "inline"
-
 	if ctx.Query("d") == "true" {
 		disposition = "attachment"
 	}
 
-	ctx.Header("Content-Disposition", fmt.Sprintf("%s; filename=\"%s\"", disposition, file.FileName))
-
-	if r.Method != "HEAD" {
-		pipe, err := stream.NewStreamPipe(ctx, worker.Client, file.Location, start, end, log)
+	var pipe io.ReadCloser
+	if r.Method != http.MethodHead {
+		refresh := func(refreshCtx context.Context) (tg.InputFileLocationClass, error) {
+			utils.InvalidateFileCache(messageID, worker.Client.Self.ID)
+			freshFile, err := utils.FileFromMessage(refreshCtx, worker.Client, messageID)
+			if err != nil {
+				return nil, err
+			}
+			return freshFile.Location, nil
+		}
+		pipe, err = stream.NewStreamPipe(r.Context(), worker.Client, file.Location, start, end, log, refresh)
 		if err != nil {
 			log.Error("Failed to create stream pipe", zap.Error(err))
+			http.Error(w, "failed to start stream", http.StatusInternalServerError)
 			return
 		}
 		defer pipe.Close()
-		if _, err := io.CopyN(w, pipe, contentLength); err != nil {
-			if !utils.IsClientDisconnectError(err) {
-				log.Error("Error while copying stream", zap.Error(err))
-			}
+	}
+
+	ctx.Header("Accept-Ranges", "bytes")
+	if rangeHeader != "" {
+		ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, file.FileSize))
+		log.Info("Content-Range", zap.Int64("start", start), zap.Int64("end", end), zap.Int64("fileSize", file.FileSize))
+	}
+	ctx.Header("Content-Type", mimeType)
+	ctx.Header("Content-Length", strconv.FormatInt(contentLength, 10))
+	ctx.Header("Content-Disposition", contentDisposition(disposition, file.FileName))
+
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+	if _, err := io.CopyN(w, pipe, contentLength); err != nil {
+		if !utils.IsClientDisconnectError(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			log.Error("Error while copying stream", zap.Error(err))
 		}
 	}
 }

@@ -1,0 +1,9 @@
+.git
+.github
+.vscode
+logs
+sessions
+fsb.env
+*.session
+*.session-journal
+fsb

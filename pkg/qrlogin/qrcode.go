@@ -14,6 +14,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gotd/td/session"
@@ -67,7 +68,16 @@ func GenerateQRSession(apiId int, apiHash string) error {
 	})
 	var stringSession string
 	qrWriter := &CustomWriter{}
-	tickerCtx, cancelTicker := context.WithCancel(context.Background())
+	var tickerMu sync.Mutex
+	var cancelTicker context.CancelFunc
+	defer func() {
+		tickerMu.Lock()
+		if cancelTicker != nil {
+			cancelTicker()
+		}
+		tickerMu.Unlock()
+	}()
+
 	err := client.Run(ctx, func(ctx context.Context) error {
 		authorization, err := client.QR().Auth(ctx, loggedIn, func(ctx context.Context, token qrlogin.Token) error {
 			if qrWriter.LineLength == 0 {
@@ -76,7 +86,16 @@ func GenerateQRSession(apiId int, apiHash string) error {
 			clearQrCode(qrWriter)
 			printQrCode(token.URL(), qrWriter)
 			qrWriter.Write([]byte("\nTo log in, Open your Telegram app and go to Settings > Devices > Scan QR and scan the QR code.\n"))
-			go func(ctx context.Context) {
+
+			tickerMu.Lock()
+			if cancelTicker != nil {
+				cancelTicker()
+			}
+			tickerCtx, stopTicker := context.WithCancel(context.Background())
+			cancelTicker = stopTicker
+			tickerMu.Unlock()
+
+			go func(ctx context.Context, token qrlogin.Token) {
 				ticker := time.NewTicker(1 * time.Second)
 				defer ticker.Stop()
 				for {
@@ -91,27 +110,31 @@ func GenerateQRSession(apiId int, apiHash string) error {
 						fmt.Printf("\rThis code expires in %s", expiresIn.Truncate(time.Second))
 					}
 				}
-			}(tickerCtx)
+			}(tickerCtx, token)
 			return nil
 		})
 		if err != nil {
-			if tgerr.Is(err, "SESSION_PASSWORD_NEEDED") {
+			if !tgerr.Is(err, "SESSION_PASSWORD_NEEDED") {
+				return err
+			}
+			tickerMu.Lock()
+			if cancelTicker != nil {
 				cancelTicker()
-				fmt.Println("\n2FA password is required, enter it below: ")
-				passkey, _ := reader.ReadString('\n')
-				strippedPasskey := strings.TrimSpace(passkey)
-				authorization, err = client.Auth().Password(ctx, strippedPasskey)
-				if err != nil {
-					if err.Error() == "invalid password" {
-						fmt.Println("Invalid password, please try again.")
-					}
-					fmt.Println("Error while logging in: ", err)
-					return nil
-				}
+				cancelTicker = nil
+			}
+			tickerMu.Unlock()
+			fmt.Println("\n2FA password is required, enter it below: ")
+			passkey, readErr := reader.ReadString('\n')
+			if readErr != nil {
+				return readErr
+			}
+			strippedPasskey := strings.TrimSpace(passkey)
+			authorization, err = client.Auth().Password(ctx, strippedPasskey)
+			if err != nil {
+				return fmt.Errorf("password login failed: %w", err)
 			}
 		}
 		if authorization == nil {
-			cancel()
 			return errors.New("authorization is nil")
 		}
 		user, err := client.Self(ctx)
@@ -123,26 +146,33 @@ func GenerateQRSession(apiId int, apiHash string) error {
 		} else {
 			fmt.Println("Logged in as @", user.Username)
 		}
-		res, _ := sessionStorage.LoadSession(ctx)
+		res, err := sessionStorage.LoadSession(ctx)
+		if err != nil {
+			return err
+		}
 		type jsonDataStruct struct {
 			Version int
 			Data    session.Data
 		}
 		var jsonData jsonDataStruct
-		json.Unmarshal(res, &jsonData)
+		if err := json.Unmarshal(res, &jsonData); err != nil {
+			return err
+		}
 		stringSession, err = EncodeToPyrogramSession(&jsonData.Data, int32(apiId))
 		if err != nil {
 			return err
 		}
 		fmt.Println("Your pyrogram session string:", stringSession)
-		client.API().MessagesSendMessage(
+		if _, err := client.API().MessagesSendMessage(
 			ctx,
 			&tg.MessagesSendMessageRequest{
 				NoWebpage: true,
 				Peer:      &tg.InputPeerSelf{},
 				Message:   "Your pyrogram session string: " + stringSession,
 			},
-		)
+		); err != nil {
+			fmt.Fprintln(os.Stderr, "warning: failed to send session to Saved Messages:", err)
+		}
 		return nil
 	})
 	if err != nil {

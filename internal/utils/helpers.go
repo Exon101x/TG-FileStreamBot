@@ -37,7 +37,8 @@ func IsClientDisconnectError(err error) bool {
 	return strings.Contains(errStr, "connection was aborted") ||
 		strings.Contains(errStr, "connection reset by peer") ||
 		strings.Contains(errStr, "broken pipe") ||
-		strings.Contains(errStr, "forcibly closed")
+		strings.Contains(errStr, "forcibly closed") ||
+		strings.Contains(errStr, "context canceled")
 }
 
 // telegram helper functions
@@ -54,13 +55,18 @@ func GetTGMessage(ctx context.Context, client *gotgproto.Client, messageID int) 
 	if err != nil {
 		return nil, err
 	}
-	messages := res.(*tg.MessagesChannelMessages)
-	message := messages.Messages[0]
-	if _, ok := message.(*tg.Message); ok {
-		return message.(*tg.Message), nil
-	} else {
-		return nil, fmt.Errorf("this file was deleted")
+	messages, ok := res.(*tg.MessagesChannelMessages)
+	if !ok {
+		return nil, fmt.Errorf("unexpected messages response type %T", res)
 	}
+	if len(messages.Messages) == 0 {
+		return nil, errors.New("message not found")
+	}
+	message, ok := messages.Messages[0].(*tg.Message)
+	if !ok {
+		return nil, errors.New("this file was deleted")
+	}
+	return message, nil
 }
 
 func FileFromMedia(media tg.MessageMediaClass) (*types.File, error) {
@@ -76,6 +82,9 @@ func FileFromMedia(media tg.MessageMediaClass) (*types.File, error) {
 				fileName = name.FileName
 				break
 			}
+		}
+		if fileName == "" {
+			fileName = fmt.Sprintf("file_%d", document.ID)
 		}
 		return &types.File{
 			Location: document.AsInputDocumentFileLocation(),
@@ -105,23 +114,37 @@ func FileFromMedia(media tg.MessageMediaClass) (*types.File, error) {
 		location.ThumbSize = size.GetType()
 		return &types.File{
 			Location: location,
-			FileSize: 0, // caller should judge if this is a photo or not
+			FileSize: 0,
 			FileName: fmt.Sprintf("photo_%d.jpg", photo.GetID()),
 			MimeType: "image/jpeg",
 			ID:       photo.GetID(),
+			IsPhoto:  true,
 		}, nil
 	}
 	return nil, fmt.Errorf("unexpected type %T", media)
 }
 
+func fileCacheKey(messageID int, clientID int64) string {
+	return fmt.Sprintf("file:%d:%d:%d", config.ValueOf.LogChannelID, messageID, clientID)
+}
+
+func InvalidateFileCache(messageID int, clientID int64) {
+	if cacheStore := cache.GetCache(); cacheStore != nil {
+		_ = cacheStore.Delete(fileCacheKey(messageID, clientID))
+	}
+}
+
 func FileFromMessage(ctx context.Context, client *gotgproto.Client, messageID int) (*types.File, error) {
-	key := fmt.Sprintf("file:%d:%d", messageID, client.Self.ID)
+	key := fileCacheKey(messageID, client.Self.ID)
 	log := Logger.Named("GetMessageMedia")
-	var cachedMedia types.File
-	err := cache.GetCache().Get(key, &cachedMedia)
-	if err == nil {
-		log.Debug("Using cached media message properties", zap.Int("messageID", messageID), zap.Int64("clientID", client.Self.ID))
-		return &cachedMedia, nil
+	cacheStore := cache.GetCache()
+	if cacheStore != nil {
+		var cachedMedia types.File
+		err := cacheStore.Get(key, &cachedMedia)
+		if err == nil {
+			log.Debug("Using cached media message properties", zap.Int("messageID", messageID), zap.Int64("clientID", client.Self.ID))
+			return &cachedMedia, nil
+		}
 	}
 	log.Debug("Fetching file properties from message ID", zap.Int("messageID", messageID), zap.Int64("clientID", client.Self.ID))
 	message, err := GetTGMessage(ctx, client, messageID)
@@ -132,13 +155,10 @@ func FileFromMessage(ctx context.Context, client *gotgproto.Client, messageID in
 	if err != nil {
 		return nil, err
 	}
-	err = cache.GetCache().Set(
-		key,
-		file,
-		3600,
-	)
-	if err != nil {
-		return nil, err
+	if cacheStore != nil {
+		if err := cacheStore.Set(key, file, 3600); err != nil && Logger != nil {
+			Logger.Warn("Failed to cache file metadata", zap.Error(err))
+		}
 	}
 	return file, nil
 }
@@ -147,6 +167,8 @@ func GetLogChannelPeer(ctx context.Context, api *tg.Client, peerStorage *storage
 	cachedInputPeer := peerStorage.GetInputPeerById(config.ValueOf.LogChannelID)
 
 	switch peer := cachedInputPeer.(type) {
+	case nil:
+		break
 	case *tg.InputPeerEmpty:
 		break
 	case *tg.InputPeerChannel:
@@ -176,7 +198,7 @@ func GetLogChannelPeer(ctx context.Context, api *tg.Client, peerStorage *storage
 	return channel.AsInput(), nil
 }
 
-func ForwardMessages(ctx *ext.Context, fromChatId, toChatId int64, messageID int) (*tg.Updates, error) {
+func ForwardMessages(ctx *ext.Context, fromChatId, toChatId int64, messageID int) ([]tg.UpdateClass, error) {
 	fromPeer := ctx.PeerStorage.GetInputPeerById(fromChatId)
 	if fromPeer.Zero() {
 		return nil, fmt.Errorf("fromChatId: %d is not a valid peer", fromChatId)
@@ -194,5 +216,12 @@ func ForwardMessages(ctx *ext.Context, fromChatId, toChatId int64, messageID int
 	if err != nil {
 		return nil, err
 	}
-	return update.(*tg.Updates), nil
+	switch result := update.(type) {
+	case *tg.Updates:
+		return result.Updates, nil
+	case *tg.UpdatesCombined:
+		return result.Updates, nil
+	default:
+		return nil, fmt.Errorf("unexpected updates response type %T", update)
+	}
 }
