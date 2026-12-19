@@ -17,11 +17,15 @@ on:
 jobs:
   notify:
     runs-on: ubuntu-latest
+    env:
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      CHAT_ID: ${{ secrets.CHAT_ID }}
     steps:
       - uses: actions/checkout@v6
       - name: Notify the commit on Telegram.
+        if: ${{ env.BOT_TOKEN != '' && env.CHAT_ID != '' }}
         uses: EverythingSuckz/github-telegram-notify@main
         with:
-          bot_token: '${{ secrets.BOT_TOKEN }}'
-          chat_id: '${{ secrets.CHAT_ID }}'
+          bot_token: '${{ env.BOT_TOKEN }}'
+          chat_id: '${{ env.CHAT_ID }}'
           topic_id: '${{ secrets.TOPIC_ID }}'
