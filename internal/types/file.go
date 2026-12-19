@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"time"
 
 	"github.com/gotd/td/tg"
 )
@@ -16,6 +17,7 @@ type File struct {
 	MimeType string
 	ID       int64
 	IsPhoto  bool
+	Date     time.Time
 }
 
 type HashableFileStruct struct {

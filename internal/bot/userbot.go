@@ -47,8 +47,20 @@ func StartUserBot(l *zap.Logger) {
 	}
 }
 
+func (u *UserBotStruct) Stop() {
+	if u == nil {
+		return
+	}
+	if u.client != nil {
+		u.client.Stop()
+	}
+}
+
 func (u *UserBotStruct) AddBotsAsAdmins() error {
 	u.log.Info("Preparing to add bots as admins")
+	if u.client == nil {
+		return errors.New("userbot is not started")
+	}
 	ctx := u.client.CreateContext()
 	channel := config.ValueOf.LogChannelID
 	channelInfos, err := u.client.API().ChannelsGetChannels(
@@ -95,11 +107,15 @@ func (u *UserBotStruct) AddBotsAsAdmins() error {
 			currentAdmins = append(currentAdmins, user.UserID)
 		}
 	}
-	for _, bot := range Workers.Bots {
+	for _, bot := range Workers.Snapshot() {
+		self := bot.SelfUser()
+		if self == nil {
+			continue
+		}
 		isAdmin := false
 		for _, admin := range currentAdmins {
-			if admin == bot.Self.ID {
-				u.log.Sugar().Infof("Bot @%s is already an admin", bot.Self.Username)
+			if admin == self.ID {
+				u.log.Sugar().Infof("Bot @%s is already an admin", self.Username)
 				isAdmin = true
 				break
 			}
@@ -107,13 +123,13 @@ func (u *UserBotStruct) AddBotsAsAdmins() error {
 		if isAdmin {
 			continue
 		}
-		botInfo, err := ctx.ResolveUsername(bot.Self.Username)
+		botInfo, err := ctx.ResolveUsername(self.Username)
 		if err != nil {
 			u.log.Warn(err.Error())
 			continue
 		}
 		if botInfo == nil {
-			u.log.Sugar().Warnf("Could not resolve @%s", bot.Self.Username)
+			u.log.Sugar().Warnf("Could not resolve @%s", self.Username)
 			continue
 		}
 		_, err = u.client.API().ChannelsEditAdmin(
@@ -128,11 +144,11 @@ func (u *UserBotStruct) AddBotsAsAdmins() error {
 			},
 		)
 		if err != nil {
-			u.log.Sugar().Warnf("Failed to add @%s as admin", bot.Self.Username)
+			u.log.Sugar().Warnf("Failed to add @%s as admin", self.Username)
 			u.log.Warn(err.Error())
 			continue
 		}
-		u.log.Sugar().Infof("Added @%s as admin", bot.Self.Username)
+		u.log.Sugar().Infof("Added @%s as admin", self.Username)
 	}
 	return nil
 }

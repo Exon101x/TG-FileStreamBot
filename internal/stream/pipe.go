@@ -2,6 +2,7 @@ package stream
 
 import (
 	"EverythingSuckz/fsb/config"
+	"EverythingSuckz/fsb/internal/metrics"
 	"EverythingSuckz/fsb/internal/utils"
 	"context"
 	"crypto/aes"
@@ -45,9 +46,11 @@ type StreamPipe struct {
 
 	// tg connection
 	client      *gotgproto.Client
+	fileID      int64
 	location    tg.InputFileLocationClass
 	locationMu  sync.RWMutex
 	refreshFunc func(context.Context) (tg.InputFileLocationClass, error)
+	downloadFn  func(context.Context, int64, int64) ([]byte, error)
 
 	// range stuff
 	start      int64
@@ -64,7 +67,8 @@ type StreamPipe struct {
 	bytesRead    int64
 
 	// lifecycle
-	closeOnce sync.Once
+	concurrency int
+	closeOnce   sync.Once
 }
 
 // class function which creates a StreamPipe with default configuration.
@@ -76,34 +80,103 @@ func NewStreamPipe(
 	log *zap.Logger,
 	refresh func(context.Context) (tg.InputFileLocationClass, error),
 ) (io.ReadCloser, error) {
+	return NewStreamPipeWithID(ctx, client, location, 0, start, end, log, refresh)
+}
 
+// NewStreamPipeWithID creates a Telegram stream pipe with a cache key file ID.
+func NewStreamPipeWithID(
+	ctx context.Context,
+	client *gotgproto.Client,
+	location tg.InputFileLocationClass,
+	fileID int64,
+	start, end int64,
+	log *zap.Logger,
+	refresh func(context.Context) (tg.InputFileLocationClass, error),
+) (io.ReadCloser, error) {
+	return newStreamPipe(ctx, client, location, fileID, nil, start, end, log, refresh)
+}
+
+// NewSourcePipe creates a stream pipe from a custom block downloader. Tests and
+// integration checks use it without Telegram credentials.
+func NewSourcePipe(
+	ctx context.Context,
+	fileID int64,
+	start, end int64,
+	log *zap.Logger,
+	download func(context.Context, int64, int64) ([]byte, error),
+) (io.ReadCloser, error) {
+	return newStreamPipe(ctx, nil, nil, fileID, download, start, end, log, nil)
+}
+
+func newStreamPipe(
+	ctx context.Context,
+	client *gotgproto.Client,
+	location tg.InputFileLocationClass,
+	fileID int64,
+	download func(context.Context, int64, int64) ([]byte, error),
+	start, end int64,
+	log *zap.Logger,
+	refresh func(context.Context) (tg.InputFileLocationClass, error),
+) (io.ReadCloser, error) {
 	if start > end {
 		return nil, fmt.Errorf("invalid range: start (%d) > end (%d)", start, end)
+	}
+	if log == nil {
+		log = zap.NewNop()
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
 
 	totalBytes := end - start + 1
 	blockSize := calculateBlockSize(start, end)
+	queueCap, concurrency := boundedPrefetch(config.ValueOf.StreamConcurrency, config.ValueOf.StreamBufferCount, blockSize)
 
 	p := &StreamPipe{
 		ctx:         ctx,
 		cancel:      cancel,
 		log:         log.Named("StreamPipe"),
 		client:      client,
+		fileID:      fileID,
 		location:    location,
 		refreshFunc: refresh,
+		downloadFn:  download,
 		start:       start,
 		end:         end,
 		blockSize:   blockSize,
 		totalBytes:  totalBytes,
-		blockQueue:  make(chan []byte, config.ValueOf.StreamBufferCount),
+		blockQueue:  make(chan []byte, queueCap),
+		concurrency: concurrency,
 	}
 
 	// start prefetching in background
 	go p.prefetch()
 
 	return p, nil
+}
+
+const maxPrefetchBytes int64 = 128 << 20
+
+func boundedPrefetch(requestedConcurrency, requestedBuffers int, blockSize int64) (int, int) {
+	if requestedConcurrency < 1 {
+		requestedConcurrency = 1
+	}
+	if requestedBuffers < 1 {
+		requestedBuffers = 1
+	}
+	if blockSize <= 0 {
+		return requestedBuffers, requestedConcurrency
+	}
+	maxBlocks := maxPrefetchBytes / blockSize
+	if maxBlocks < 1 {
+		maxBlocks = 1
+	}
+	if int64(requestedBuffers) > maxBlocks {
+		requestedBuffers = int(maxBlocks)
+	}
+	if int64(requestedConcurrency) > maxBlocks {
+		requestedConcurrency = int(maxBlocks)
+	}
+	return requestedBuffers, requestedConcurrency
 }
 
 func (p *StreamPipe) getLocation() tg.InputFileLocationClass {
@@ -181,7 +254,7 @@ func (p *StreamPipe) prefetch() {
 		}
 
 		// fetch a batch of blocks concurrently
-		batchSize := min(config.ValueOf.StreamConcurrency, totalBlocks-currentBlock)
+		batchSize := min(p.concurrency, totalBlocks-currentBlock)
 		blocks := make([][]byte, batchSize)
 
 		var wg sync.WaitGroup
@@ -274,8 +347,20 @@ func isFileReferenceError(err error) bool {
 	return strings.Contains(strings.ToUpper(err.Error()), "FILE_REFERENCE")
 }
 
-// downloadBlockWithRetry fetches a block with exponential backoff retry.
+// downloadBlockWithRetry fetches a block through the shared cache with retry.
 func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
+	if p.fileID != 0 {
+		if cache := CurrentBlockCache(); cache != nil {
+			key := BlockKey{FileID: p.fileID, Offset: offset, BlockSize: p.blockSize}
+			return cache.loadOrFetch(key, func() ([]byte, error) {
+				return p.downloadBlockWithRetryUncached(offset)
+			})
+		}
+	}
+	return p.downloadBlockWithRetryUncached(offset)
+}
+
+func (p *StreamPipe) downloadBlockWithRetryUncached(offset int64) ([]byte, error) {
 	var lastErr error
 
 	// TODO: make configurable later
@@ -333,14 +418,19 @@ func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
 	return nil, fmt.Errorf("%w: %v", ErrMaxRetriesExceeded, lastErr)
 }
 
-// downloadBlock fetches a single block from Telegram.
+// downloadBlock fetches a single block from Telegram or a custom source.
 func (p *StreamPipe) downloadBlock(ctx context.Context, offset int64) ([]byte, error) {
 	p.log.Sugar().Debugf("Downloading block at offset %d (block size: %d)", offset, p.blockSize)
+	if p.downloadFn != nil {
+		metrics.Default.IncTelegram("upload.get_file", nil)
+		return p.downloadFn(ctx, offset, p.blockSize)
+	}
 	res, err := p.client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
 		Offset:   offset,
 		Limit:    int(p.blockSize),
 		Location: p.getLocation(),
 	})
+	metrics.Default.IncTelegram("upload.get_file", err)
 
 	if err != nil {
 		return nil, err
@@ -370,6 +460,7 @@ func (p *StreamPipe) downloadCDNBlock(ctx context.Context, redirect *tg.UploadFi
 			Offset:    offset,
 			Limit:     int(p.blockSize),
 		})
+		metrics.Default.IncTelegram("upload.get_cdn_file", err)
 		if err != nil {
 			return nil, err
 		}

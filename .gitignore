@@ -21,9 +21,12 @@ go.work
 fsb.env
 .env
 
-# Session files
+# Session files and application database
 *.session*
-sessons/
+sessions/
+*.db
+*.db-shm
+*.db-wal
 
 # build folder
 dist/

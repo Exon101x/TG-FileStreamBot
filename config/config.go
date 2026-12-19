@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,6 +21,9 @@ import (
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 )
+
+// Config is an exported alias so other packages can build config values.
+type Config = config
 
 var ValueOf = &config{}
 
@@ -45,14 +50,14 @@ func (au *allowedUsers) Decode(value string) error {
 
 type config struct {
 	ApiID          int32        `envconfig:"API_ID" required:"true"`
-	ApiHash        string       `envconfig:"API_HASH" required:"true"`
-	BotToken       string       `envconfig:"BOT_TOKEN" required:"true"`
+	ApiHash        string       `envconfig:"API_HASH"`
+	BotToken       string       `envconfig:"BOT_TOKEN"`
 	LogChannelID   int64        `envconfig:"LOG_CHANNEL" required:"true"`
 	Dev            bool         `envconfig:"DEV" default:"false"`
 	Port           int          `envconfig:"PORT" default:"8080"`
 	HostPort       int          `envconfig:"HOST_PORT"`
 	Host           string       `envconfig:"HOST" default:""`
-	HashLength     int          `envconfig:"HASH_LENGTH" default:"6"`
+	HashLength     int          `envconfig:"HASH_LENGTH" default:"12"`
 	HashSecret     string       `envconfig:"HASH_SECRET"`
 	UseSessionFile bool         `envconfig:"USE_SESSION_FILE" default:"true"`
 	UserSession    string       `envconfig:"USER_SESSION"`
@@ -63,11 +68,38 @@ type config struct {
 	// PublicIP is the public IP fetched at startup when UsePublicIP is true.
 	PublicIP string
 
+	// Persistence and link defaults.
+	DBPath           string        `envconfig:"DB_PATH" default:"sessions/fsb.db"`
+	LinkDefaultTTL   time.Duration `envconfig:"LINK_DEFAULT_TTL" default:"0s"`
+	AllowLegacyLinks bool          `envconfig:"ALLOW_LEGACY_LINKS" default:"false"`
+
+	// Access, quotas, admin API, and admin listener.
+	OwnerIDs          allowedUsers `envconfig:"OWNER_IDS"`
+	AdminIDs          allowedUsers `envconfig:"ADMIN_IDS"`
+	DefaultDailyLinks int64        `envconfig:"DEFAULT_DAILY_LINKS" default:"0"`
+	DefaultDailyBytes int64        `envconfig:"DEFAULT_DAILY_BYTES" default:"0"`
+	AdminEnabled      bool         `envconfig:"ADMIN_ENABLED" default:"true"`
+	AdminAPIToken     string       `envconfig:"ADMIN_API_TOKEN"`
+	AdminListen       string       `envconfig:"ADMIN_LISTEN" default:""`
+	AdminPprof        bool         `envconfig:"ADMIN_PPROF" default:"false"`
+	SecureCookies     bool         `envconfig:"SECURE_COOKIES" default:"false"`
+
+	// Proxy and rate limits.
+	TrustedProxies       []string `envconfig:"TRUSTED_PROXIES"`
+	RateLimitGlobalRPS   float64  `envconfig:"RATE_LIMIT_GLOBAL_RPS" default:"100"`
+	RateLimitGlobalBurst int      `envconfig:"RATE_LIMIT_GLOBAL_BURST" default:"200"`
+	RateLimitIPRPS       float64  `envconfig:"RATE_LIMIT_IP_RPS" default:"10"`
+	RateLimitIPBurst     int      `envconfig:"RATE_LIMIT_IP_BURST" default:"20"`
+	MaxActiveStreams     int      `envconfig:"MAX_ACTIVE_STREAMS" default:"64"`
+	MaxStreamsPerIP      int      `envconfig:"MAX_STREAMS_PER_IP" default:"8"`
+
 	// stream specific config
 	StreamConcurrency int `envconfig:"STREAM_CONCURRENCY" default:"4"`
 	StreamBufferCount int `envconfig:"STREAM_BUFFER_COUNT" default:"8"`
 	StreamTimeoutSec  int `envconfig:"STREAM_TIMEOUT_SEC" default:"30"`
 	StreamMaxRetries  int `envconfig:"STREAM_MAX_RETRIES" default:"3"`
+	StreamCacheSizeMB int `envconfig:"STREAM_CACHE_SIZE_MB" default:"64"`
+	StreamCacheTTLSec int `envconfig:"STREAM_CACHE_TTL_SEC" default:"600"`
 }
 
 var (
@@ -99,7 +131,7 @@ func SetFlagsFromConfig(cmd *cobra.Command) {
 	cmd.Flags().Bool("dev", false, "Enable development mode")
 	cmd.Flags().IntP("port", "p", 8080, "Server port")
 	cmd.Flags().String("host", "", "Server host that will be included in links")
-	cmd.Flags().Int("hash-length", 6, "Hash length in links")
+	cmd.Flags().Int("hash-length", 12, "Legacy stream hash length in links")
 	cmd.Flags().Bool("use-session-file", true, "Use session files")
 	cmd.Flags().String("user-session", "", "Pyrogram user session")
 	cmd.Flags().Bool("use-public-ip", false, "Use public IP instead of local IP")
@@ -195,12 +227,17 @@ func (c *config) PublicPort() int {
 	return c.Port
 }
 
-func (c *config) setupEnvVars(log *zap.Logger, cmd *cobra.Command) {
+func (c *config) setupEnvVars(log *zap.Logger, cmd *cobra.Command) error {
 	c.loadFromEnvFile(log)
 	c.loadConfigFromArgs(log, cmd)
-	err := envconfig.Process("", c)
-	if err != nil {
-		log.Fatal("Error while parsing env variables", zap.Error(err))
+	if err := envconfig.Process("", c); err != nil {
+		return fmt.Errorf("parse env variables: %w", err)
+	}
+	if err := c.loadSecretFiles(); err != nil {
+		return err
+	}
+	if c.Host != "" {
+		c.Host = strings.TrimRight(c.Host, "/")
 	}
 	ip, ipErr := getIP(c.UsePublicIP)
 	if ipErr != nil {
@@ -252,40 +289,217 @@ func (c *config) setupEnvVars(log *zap.Logger, cmd *cobra.Command) {
 	for _, entry := range entries {
 		c.MultiTokens = append(c.MultiTokens, entry.token)
 	}
+	return nil
+}
+
+func (c *config) loadSecretFiles() error {
+	secrets := []struct {
+		fileEnv string
+		target  *string
+	}{
+		{fileEnv: "API_HASH_FILE", target: &c.ApiHash},
+		{fileEnv: "BOT_TOKEN_FILE", target: &c.BotToken},
+		{fileEnv: "HASH_SECRET_FILE", target: &c.HashSecret},
+		{fileEnv: "USER_SESSION_FILE", target: &c.UserSession},
+		{fileEnv: "ADMIN_API_TOKEN_FILE", target: &c.AdminAPIToken},
+	}
+	for _, secret := range secrets {
+		path := strings.TrimSpace(os.Getenv(secret.fileEnv))
+		if path == "" {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", secret.fileEnv, err)
+		}
+		value := strings.TrimSpace(string(data))
+		if value == "" {
+			return fmt.Errorf("%s is empty", secret.fileEnv)
+		}
+		*secret.target = value
+	}
+	return nil
+}
+
+func (c *config) Validate() error {
+	var problems []string
+	add := func(format string, args ...any) {
+		problems = append(problems, fmt.Sprintf(format, args...))
+	}
+
+	if c.ApiID <= 0 {
+		add("API_ID must be greater than 0")
+	}
+	if strings.TrimSpace(c.ApiHash) == "" {
+		add("API_HASH is required")
+	}
+	if strings.TrimSpace(c.BotToken) == "" {
+		add("BOT_TOKEN is required")
+	}
+	if c.LogChannelID <= 0 {
+		add("LOG_CHANNEL must be a valid channel ID")
+	}
+	if c.Port < 1 || c.Port > 65535 {
+		add("PORT must be between 1 and 65535")
+	}
+	if c.HostPort < 0 || c.HostPort > 65535 {
+		add("HOST_PORT must be 0 or between 1 and 65535")
+	}
+	if err := validateBaseURL(c.Host); err != nil {
+		add("HOST %s", err.Error())
+	}
+	if c.HashLength < 8 || c.HashLength > 32 {
+		add("HASH_LENGTH must be between 8 and 32")
+	}
+	if strings.TrimSpace(c.DBPath) == "" {
+		add("DB_PATH is required")
+	}
+	if c.LinkDefaultTTL < 0 {
+		add("LINK_DEFAULT_TTL cannot be negative")
+	}
+	validateIDList := func(name string, ids []int64) {
+		for _, id := range ids {
+			if id <= 0 {
+				add("%s must contain positive Telegram user IDs", name)
+				return
+			}
+		}
+	}
+	validateIDList("ALLOWED_USERS", c.AllowedUsers)
+	validateIDList("OWNER_IDS", c.OwnerIDs)
+	validateIDList("ADMIN_IDS", c.AdminIDs)
+	if c.DefaultDailyLinks < 0 {
+		add("DEFAULT_DAILY_LINKS cannot be negative")
+	}
+	if c.DefaultDailyBytes < 0 {
+		add("DEFAULT_DAILY_BYTES cannot be negative")
+	}
+	if c.AdminListen != "" {
+		if err := validateListenAddr(c.AdminListen); err != nil {
+			add("ADMIN_LISTEN %s", err.Error())
+		}
+	}
+	c.validateTrustedProxies(add)
+	validatePositiveFloat := func(name string, value float64) {
+		if math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
+			add("%s must be a positive number", name)
+		}
+	}
+	validatePositiveFloat("RATE_LIMIT_GLOBAL_RPS", c.RateLimitGlobalRPS)
+	validatePositiveFloat("RATE_LIMIT_IP_RPS", c.RateLimitIPRPS)
+	if c.RateLimitGlobalBurst < 1 {
+		add("RATE_LIMIT_GLOBAL_BURST must be at least 1")
+	}
+	if c.RateLimitIPBurst < 1 {
+		add("RATE_LIMIT_IP_BURST must be at least 1")
+	}
+	if c.MaxActiveStreams < 1 {
+		add("MAX_ACTIVE_STREAMS must be at least 1")
+	}
+	if c.MaxStreamsPerIP < 1 {
+		add("MAX_STREAMS_PER_IP must be at least 1")
+	}
+	if c.StreamConcurrency < 1 || c.StreamConcurrency > 32 {
+		add("STREAM_CONCURRENCY must be between 1 and 32")
+	}
+	if c.StreamBufferCount < 1 || c.StreamBufferCount > 64 {
+		add("STREAM_BUFFER_COUNT must be between 1 and 64")
+	}
+	if c.StreamTimeoutSec < 1 || c.StreamTimeoutSec > 600 {
+		add("STREAM_TIMEOUT_SEC must be between 1 and 600")
+	}
+	if c.StreamMaxRetries < 1 || c.StreamMaxRetries > 10 {
+		add("STREAM_MAX_RETRIES must be between 1 and 10")
+	}
+	if c.StreamCacheSizeMB < 0 || c.StreamCacheSizeMB > 4096 {
+		add("STREAM_CACHE_SIZE_MB must be between 0 and 4096")
+	}
+	if c.StreamCacheTTLSec < 0 || c.StreamCacheTTLSec > 86400 {
+		add("STREAM_CACHE_TTL_SEC must be between 0 and 86400")
+	}
+
+	if len(problems) > 0 {
+		return fmt.Errorf("invalid config: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+func validateBaseURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("is not a valid URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return errors.New("must start with http:// or https://")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return errors.New("must include a host")
+	}
+	if u.User != nil {
+		return errors.New("must not include a username or password")
+	}
+	if u.Path != "" {
+		return errors.New("must not include a path")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("must not include a query or fragment")
+	}
+	return nil
+}
+
+func validateListenAddr(raw string) error {
+	_, portText, err := net.SplitHostPort(raw)
+	if err != nil {
+		return errors.New("must be in host:port form")
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("must use a port between 1 and 65535")
+	}
+	return nil
+}
+
+func (c *config) validateTrustedProxies(add func(string, ...any)) {
+	cleaned := make([]string, 0, len(c.TrustedProxies))
+	for _, raw := range c.TrustedProxies {
+		value := strings.TrimSpace(raw)
+		if value == "" {
+			continue
+		}
+		if strings.Contains(value, "/") {
+			if _, _, err := net.ParseCIDR(value); err != nil {
+				add("TRUSTED_PROXIES entry %q is not a valid IP or CIDR", value)
+				continue
+			}
+		} else if net.ParseIP(value) == nil {
+			add("TRUSTED_PROXIES entry %q is not a valid IP or CIDR", value)
+			continue
+		}
+		cleaned = append(cleaned, value)
+	}
+	c.TrustedProxies = cleaned
+}
+
+// LoadE loads and validates config and returns an error instead of exiting.
+func LoadE(log *zap.Logger, cmd *cobra.Command) error {
+	log = log.Named("Config")
+	defer log.Info("Loaded config")
+	if err := ValueOf.setupEnvVars(log, cmd); err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	ValueOf.LogChannelID = normalizeLogChannelID(log, ValueOf.LogChannelID)
+	if err := ValueOf.Validate(); err != nil {
+		return err
+	}
+	if ValueOf.AdminEnabled && len(ValueOf.OwnerIDs) == 0 {
+		log.Warn("ADMIN_ENABLED is true but OWNER_IDS is empty; admin features are disabled")
+	}
+	return nil
 }
 
 func Load(log *zap.Logger, cmd *cobra.Command) {
-	log = log.Named("Config")
-	defer log.Info("Loaded config")
-	ValueOf.setupEnvVars(log, cmd)
-	ValueOf.LogChannelID = normalizeLogChannelID(log, ValueOf.LogChannelID)
-	if ValueOf.HashLength == 0 {
-		log.Sugar().Info("HASH_LENGTH can't be 0, defaulting to 6")
-		ValueOf.HashLength = 6
-	}
-	if ValueOf.HashLength > 32 {
-		log.Sugar().Info("HASH_LENGTH can't be more than 32, changing to 32")
-		ValueOf.HashLength = 32
-	}
-	if ValueOf.HashLength < 5 {
-		log.Sugar().Info("HASH_LENGTH can't be less than 5, defaulting to 6")
-		ValueOf.HashLength = 6
-	}
-	if ValueOf.StreamConcurrency <= 0 {
-		log.Sugar().Info("STREAM_CONCURRENCY must be greater than 0, defaulting to 4")
-		ValueOf.StreamConcurrency = 4
-	}
-	if ValueOf.StreamBufferCount <= 0 {
-		log.Sugar().Info("STREAM_BUFFER_COUNT must be greater than 0, defaulting to 8")
-		ValueOf.StreamBufferCount = 8
-	}
-	if ValueOf.StreamTimeoutSec <= 0 {
-		log.Sugar().Info("STREAM_TIMEOUT_SEC must be greater than 0, defaulting to 30 seconds")
-		ValueOf.StreamTimeoutSec = 30
-	}
-	if ValueOf.StreamMaxRetries <= 0 {
-		log.Sugar().Info("STREAM_MAX_RETRIES must be greater than 0, defaulting to 3")
-		ValueOf.StreamMaxRetries = 3
+	if err := LoadE(log, cmd); err != nil {
+		log.Fatal("Invalid config", zap.Error(err))
 	}
 }
 

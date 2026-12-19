@@ -8,7 +8,11 @@ services:
     volumes:
       - ./logs:/app/logs
       - ./sessions:/app/sessions
-      - ./fsb.env:/app/fsb.env
+      - ./fsb.env:/app/fsb.env:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
       # Host port comes from the shell or a Compose .env file, not fsb.env.
       - "${PORT:-8080}:8080"

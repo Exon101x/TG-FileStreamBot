@@ -14,9 +14,28 @@ on:
 permissions:
   contents: write
   packages: write
+  id-token: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.25
+          cache: true
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race ./...
+      - name: Build
+        run: CGO_ENABLED=0 go build -o /tmp/fsb ./cmd/fsb
+
   goreleaser:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -36,6 +55,10 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: 1.25
+      - name: Install syft for SBOM generation
+        uses: anchore/sbom-action/download-syft@v0
+      - name: Install cosign for image signing
+        uses: sigstore/cosign-installer@v3
       - name: Import GPG key
         id: import_gpg
         uses: crazy-max/ghaction-import-gpg@v6
@@ -57,3 +80,20 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
+      - name: Sign image and attach provenance
+        run: |
+          image="ghcr.io/everythingsuckz/fsb:${GITHUB_REF_NAME}"
+          digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          if [ -z "$digest" ]; then
+            echo "Could not resolve image digest for $image"
+            exit 1
+          fi
+          cosign sign --yes "$image@$digest"
+          cat > /tmp/provenance.json <<EOF
+          {
+            "buildType": "https://github.com/EverythingSuckz/TG-FileStreamBot/releases/tag/${GITHUB_REF_NAME}",
+            "builder": {"id": "github-actions"},
+            "invocation": {"configSource": {"uri": "git+https://github.com/${GITHUB_REPOSITORY}@${GITHUB_SHA}"}}
+          }
+          EOF
+          cosign attest --yes --type slsaprovenance --predicate /tmp/provenance.json "$image@$digest"

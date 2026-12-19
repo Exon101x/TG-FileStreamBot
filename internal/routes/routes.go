@@ -2,28 +2,18 @@ package routes
 
 import (
 	"net"
-	"reflect"
 	"sync"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 	"golang.org/x/time/rate"
 )
 
-type Route struct {
-	Name   string
-	Engine *gin.Engine
-}
+// log is kept for existing package tests.
+var log = zap.NewNop()
 
-func (r *Route) Init(engine *gin.Engine) {
-	r.Engine = engine
-}
-
-type allRoutes struct {
-	log *zap.Logger
-}
-
+// The old helpers stay for compatibility with existing package tests. New
+// routes use httpx.RateLimiter configured from app config.
 var (
 	globalStreamLimiter = rate.NewLimiter(rate.Every(10*time.Millisecond), 200)
 	streamLimitMu       sync.Mutex
@@ -60,16 +50,4 @@ func allowStreamRequest(remoteAddr string) bool {
 	}
 	entry.lastSeen = now
 	return entry.limiter.Allow()
-}
-
-func Load(log *zap.Logger, r *gin.Engine) {
-	log = log.Named("routes")
-	defer log.Sugar().Info("Loaded all API Routes")
-	route := &Route{Name: "/", Engine: r}
-	route.Init(r)
-	Type := reflect.TypeOf(&allRoutes{log})
-	Value := reflect.ValueOf(&allRoutes{log})
-	for i := 0; i < Type.NumMethod(); i++ {
-		Type.Method(i).Func.Call([]reflect.Value{Value, reflect.ValueOf(route)})
-	}
 }

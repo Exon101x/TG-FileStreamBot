@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand"
 	"strings"
+	"time"
 
 	"github.com/celestix/gotgproto"
 	"github.com/celestix/gotgproto/ext"
@@ -154,6 +155,9 @@ func FileFromMessage(ctx context.Context, client *gotgproto.Client, messageID in
 	file, err := FileFromMedia(message.Media)
 	if err != nil {
 		return nil, err
+	}
+	if message.Date > 0 {
+		file.Date = time.Unix(int64(message.Date), 0).UTC()
 	}
 	if cacheStore != nil {
 		if err := cacheStore.Set(key, file, 3600); err != nil && Logger != nil {
