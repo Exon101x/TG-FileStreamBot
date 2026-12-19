@@ -12,30 +12,35 @@ var sessionCmd = &cobra.Command{
 	Use:                "session",
 	Short:              "Generate a string session.",
 	DisableSuggestions: false,
-	Run:                generateSession,
+	RunE:               generateSession,
 }
 
 func init() {
 	sessionCmd.Flags().StringP("login-type", "T", "qr", "The login type to use. Can be either 'qr' or 'phone'")
 	sessionCmd.Flags().Int32P("api-id", "I", 0, "The API ID to use for the session (required).")
 	sessionCmd.Flags().StringP("api-hash", "H", "", "The API hash to use for the session (required).")
-	sessionCmd.MarkFlagRequired("api-id")
-	sessionCmd.MarkFlagRequired("api-hash")
+	_ = sessionCmd.MarkFlagRequired("api-id")
+	_ = sessionCmd.MarkFlagRequired("api-hash")
 }
 
-func generateSession(cmd *cobra.Command, args []string) {
-	loginType, _ := cmd.Flags().GetString("login-type")
-	apiId, _ := cmd.Flags().GetInt32("api-id")
-	apiHash, _ := cmd.Flags().GetString("api-hash")
-	if loginType == "qr" {
-		qrlogin.GenerateQRSession(int(apiId), apiHash)
-	} else if loginType == "phone" {
-		generatePhoneSession()
-	} else {
-		fmt.Println("Invalid login type. Please use either 'qr' or 'phone'")
+func generateSession(cmd *cobra.Command, args []string) error {
+	loginType, err := cmd.Flags().GetString("login-type")
+	if err != nil {
+		return err
 	}
-}
-
-func generatePhoneSession() {
-	fmt.Println("Phone session is not implemented yet.")
+	apiId, err := cmd.Flags().GetInt32("api-id")
+	if err != nil {
+		return err
+	}
+	apiHash, err := cmd.Flags().GetString("api-hash")
+	if err != nil {
+		return err
+	}
+	if loginType == "qr" {
+		return qrlogin.GenerateQRSession(int(apiId), apiHash)
+	}
+	if loginType == "phone" {
+		return fmt.Errorf("phone session is not implemented yet")
+	}
+	return fmt.Errorf("invalid login type %q: use 'qr' or 'phone'", loginType)
 }

@@ -2,15 +2,21 @@ package stream
 
 import (
 	"EverythingSuckz/fsb/config"
+	"EverythingSuckz/fsb/internal/metrics"
 	"EverythingSuckz/fsb/internal/utils"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/celestix/gotgproto"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"go.uber.org/zap"
 )
 
@@ -39,8 +45,12 @@ type StreamPipe struct {
 	log    *zap.Logger
 
 	// tg connection
-	client   *gotgproto.Client
-	location tg.InputFileLocationClass
+	client      *gotgproto.Client
+	fileID      int64
+	location    tg.InputFileLocationClass
+	locationMu  sync.RWMutex
+	refreshFunc func(context.Context) (tg.InputFileLocationClass, error)
+	downloadFn  func(context.Context, int64, int64) ([]byte, error)
 
 	// range stuff
 	start      int64
@@ -57,7 +67,8 @@ type StreamPipe struct {
 	bytesRead    int64
 
 	// lifecycle
-	closeOnce sync.Once
+	concurrency int
+	closeOnce   sync.Once
 }
 
 // class function which creates a StreamPipe with default configuration.
@@ -67,34 +78,117 @@ func NewStreamPipe(
 	location tg.InputFileLocationClass,
 	start, end int64,
 	log *zap.Logger,
+	refresh func(context.Context) (tg.InputFileLocationClass, error),
 ) (io.ReadCloser, error) {
+	return NewStreamPipeWithID(ctx, client, location, 0, start, end, log, refresh)
+}
 
+// NewStreamPipeWithID creates a Telegram stream pipe with a cache key file ID.
+func NewStreamPipeWithID(
+	ctx context.Context,
+	client *gotgproto.Client,
+	location tg.InputFileLocationClass,
+	fileID int64,
+	start, end int64,
+	log *zap.Logger,
+	refresh func(context.Context) (tg.InputFileLocationClass, error),
+) (io.ReadCloser, error) {
+	return newStreamPipe(ctx, client, location, fileID, nil, start, end, log, refresh)
+}
+
+// NewSourcePipe creates a stream pipe from a custom block downloader. Tests and
+// integration checks use it without Telegram credentials.
+func NewSourcePipe(
+	ctx context.Context,
+	fileID int64,
+	start, end int64,
+	log *zap.Logger,
+	download func(context.Context, int64, int64) ([]byte, error),
+) (io.ReadCloser, error) {
+	return newStreamPipe(ctx, nil, nil, fileID, download, start, end, log, nil)
+}
+
+func newStreamPipe(
+	ctx context.Context,
+	client *gotgproto.Client,
+	location tg.InputFileLocationClass,
+	fileID int64,
+	download func(context.Context, int64, int64) ([]byte, error),
+	start, end int64,
+	log *zap.Logger,
+	refresh func(context.Context) (tg.InputFileLocationClass, error),
+) (io.ReadCloser, error) {
 	if start > end {
 		return nil, fmt.Errorf("invalid range: start (%d) > end (%d)", start, end)
+	}
+	if log == nil {
+		log = zap.NewNop()
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
 
 	totalBytes := end - start + 1
 	blockSize := calculateBlockSize(start, end)
+	queueCap, concurrency := boundedPrefetch(config.ValueOf.StreamConcurrency, config.ValueOf.StreamBufferCount, blockSize)
 
 	p := &StreamPipe{
-		ctx:        ctx,
-		cancel:     cancel,
-		log:        log.Named("StreamPipe"),
-		client:     client,
-		location:   location,
-		start:      start,
-		end:        end,
-		blockSize:  blockSize,
-		totalBytes: totalBytes,
-		blockQueue: make(chan []byte, config.ValueOf.StreamBufferCount),
+		ctx:         ctx,
+		cancel:      cancel,
+		log:         log.Named("StreamPipe"),
+		client:      client,
+		fileID:      fileID,
+		location:    location,
+		refreshFunc: refresh,
+		downloadFn:  download,
+		start:       start,
+		end:         end,
+		blockSize:   blockSize,
+		totalBytes:  totalBytes,
+		blockQueue:  make(chan []byte, queueCap),
+		concurrency: concurrency,
 	}
 
 	// start prefetching in background
 	go p.prefetch()
 
 	return p, nil
+}
+
+const maxPrefetchBytes int64 = 128 << 20
+
+func boundedPrefetch(requestedConcurrency, requestedBuffers int, blockSize int64) (int, int) {
+	if requestedConcurrency < 1 {
+		requestedConcurrency = 1
+	}
+	if requestedBuffers < 1 {
+		requestedBuffers = 1
+	}
+	if blockSize <= 0 {
+		return requestedBuffers, requestedConcurrency
+	}
+	maxBlocks := maxPrefetchBytes / blockSize
+	if maxBlocks < 1 {
+		maxBlocks = 1
+	}
+	if int64(requestedBuffers) > maxBlocks {
+		requestedBuffers = int(maxBlocks)
+	}
+	if int64(requestedConcurrency) > maxBlocks {
+		requestedConcurrency = int(maxBlocks)
+	}
+	return requestedBuffers, requestedConcurrency
+}
+
+func (p *StreamPipe) getLocation() tg.InputFileLocationClass {
+	p.locationMu.RLock()
+	defer p.locationMu.RUnlock()
+	return p.location
+}
+
+func (p *StreamPipe) setLocation(location tg.InputFileLocationClass) {
+	p.locationMu.Lock()
+	p.location = location
+	p.locationMu.Unlock()
 }
 
 // Read implements io.Reader
@@ -160,7 +254,7 @@ func (p *StreamPipe) prefetch() {
 		}
 
 		// fetch a batch of blocks concurrently
-		batchSize := min(config.ValueOf.StreamConcurrency, totalBlocks-currentBlock)
+		batchSize := min(p.concurrency, totalBlocks-currentBlock)
 		blocks := make([][]byte, batchSize)
 
 		var wg sync.WaitGroup
@@ -241,15 +335,40 @@ func (p *StreamPipe) prefetch() {
 	}
 }
 
-// downloadBlockWithRetry fetches a block with exponential backoff retry.
+func isFileReferenceError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if tgerr.Is(err, "FILE_REFERENCE_EMPTY") ||
+		tgerr.Is(err, "FILE_REFERENCE_EXPIRED") ||
+		tgerr.Is(err, "FILE_REFERENCE_INVALID") {
+		return true
+	}
+	return strings.Contains(strings.ToUpper(err.Error()), "FILE_REFERENCE")
+}
+
+// downloadBlockWithRetry fetches a block through the shared cache with retry.
 func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
+	if p.fileID != 0 {
+		if cache := CurrentBlockCache(); cache != nil {
+			key := BlockKey{FileID: p.fileID, Offset: offset, BlockSize: p.blockSize}
+			return cache.loadOrFetch(key, func() ([]byte, error) {
+				return p.downloadBlockWithRetryUncached(offset)
+			})
+		}
+	}
+	return p.downloadBlockWithRetryUncached(offset)
+}
+
+func (p *StreamPipe) downloadBlockWithRetryUncached(offset int64) ([]byte, error) {
 	var lastErr error
 
 	// TODO: make configurable later
 	backoff := 100 * time.Millisecond   // initial backoff = 100ms
 	const maxBackoff = 15 * time.Second // max backoff = 15s
+	maxRetries := config.ValueOf.StreamMaxRetries
 
-	for attempt := 0; attempt < config.ValueOf.StreamMaxRetries; attempt++ {
+	for attempt := 0; attempt < maxRetries; attempt++ {
 		// check context before each attempt
 		if p.ctx.Err() != nil {
 			return nil, p.ctx.Err()
@@ -272,6 +391,17 @@ func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
 			return nil, p.ctx.Err()
 		}
 
+		if p.refreshFunc != nil && isFileReferenceError(err) {
+			if location, refreshErr := p.refreshFunc(p.ctx); refreshErr == nil && location != nil {
+				p.setLocation(location)
+				continue
+			}
+		}
+
+		if attempt == maxRetries-1 {
+			break
+		}
+
 		// exponential backoff
 		select {
 		case <-time.After(backoff):
@@ -288,14 +418,19 @@ func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
 	return nil, fmt.Errorf("%w: %v", ErrMaxRetriesExceeded, lastErr)
 }
 
-// downloadBlock fetches a single block from Telegram.
+// downloadBlock fetches a single block from Telegram or a custom source.
 func (p *StreamPipe) downloadBlock(ctx context.Context, offset int64) ([]byte, error) {
 	p.log.Sugar().Debugf("Downloading block at offset %d (block size: %d)", offset, p.blockSize)
+	if p.downloadFn != nil {
+		metrics.Default.IncTelegram("upload.get_file", nil)
+		return p.downloadFn(ctx, offset, p.blockSize)
+	}
 	res, err := p.client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
 		Offset:   offset,
 		Limit:    int(p.blockSize),
-		Location: p.location,
+		Location: p.getLocation(),
 	})
+	metrics.Default.IncTelegram("upload.get_file", err)
 
 	if err != nil {
 		return nil, err
@@ -305,10 +440,62 @@ func (p *StreamPipe) downloadBlock(ctx context.Context, offset int64) ([]byte, e
 	case *tg.UploadFile:
 		return result.Bytes, nil
 	case *tg.UploadFileCDNRedirect:
-		// handle CDN redirect if needed (not implemented here, but could be added)
-		// https://core.telegram.org/cdn
-		return nil, fmt.Errorf("CDN redirect not supported in this implementation (redirect to DC %d)", result.DCID)
+		return p.downloadCDNBlock(ctx, result, offset)
 	default:
 		return nil, fmt.Errorf("unexpected response type: %T", res)
 	}
+}
+
+func (p *StreamPipe) downloadCDNBlock(ctx context.Context, redirect *tg.UploadFileCDNRedirect, offset int64) ([]byte, error) {
+	invoker, err := p.client.MediaOnly(ctx, redirect.DCID, 1)
+	if err != nil {
+		return nil, fmt.Errorf("connect to CDN DC %d: %w", redirect.DCID, err)
+	}
+	defer invoker.Close()
+
+	cdnAPI := tg.NewClient(invoker)
+	for attempt := 0; attempt < 2; attempt++ {
+		res, err := cdnAPI.UploadGetCDNFile(ctx, &tg.UploadGetCDNFileRequest{
+			FileToken: redirect.FileToken,
+			Offset:    offset,
+			Limit:     int(p.blockSize),
+		})
+		metrics.Default.IncTelegram("upload.get_cdn_file", err)
+		if err != nil {
+			return nil, err
+		}
+		switch result := res.(type) {
+		case *tg.UploadCDNFile:
+			return decryptCDNChunk(result.Bytes, offset, redirect)
+		case *tg.UploadCDNFileReuploadNeeded:
+			if _, err := p.client.API().UploadReuploadCDNFile(ctx, &tg.UploadReuploadCDNFileRequest{
+				FileToken:    redirect.FileToken,
+				RequestToken: result.RequestToken,
+			}); err != nil {
+				return nil, fmt.Errorf("request CDN reupload: %w", err)
+			}
+		default:
+			return nil, fmt.Errorf("unexpected CDN response type: %T", res)
+		}
+	}
+	return nil, fmt.Errorf("CDN reupload retry limit exceeded")
+}
+
+func decryptCDNChunk(src []byte, offset int64, redirect *tg.UploadFileCDNRedirect) ([]byte, error) {
+	if offset%16 != 0 {
+		return nil, fmt.Errorf("CDN offset %d is not aligned to AES block size", offset)
+	}
+	block, err := aes.NewCipher(redirect.EncryptionKey)
+	if err != nil {
+		return nil, fmt.Errorf("create CDN cipher: %w", err)
+	}
+	if len(redirect.EncryptionIv) != block.BlockSize() || len(redirect.EncryptionIv) < 4 {
+		return nil, fmt.Errorf("invalid CDN encryption IV length %d", len(redirect.EncryptionIv))
+	}
+	iv := make([]byte, len(redirect.EncryptionIv))
+	copy(iv, redirect.EncryptionIv)
+	binary.BigEndian.PutUint32(iv[len(iv)-4:], uint32(offset/16))
+	dst := make([]byte, len(src))
+	cipher.NewCTR(block, iv).XORKeyStream(dst, src)
+	return dst, nil
 }

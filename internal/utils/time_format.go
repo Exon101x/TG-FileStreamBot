@@ -6,6 +6,9 @@ import (
 )
 
 func TimeFormat(seconds uint64) (timeStr string) {
+	if seconds == 0 {
+		return "0 seconds"
+	}
 	hours, remainder := bits.Div64(0, seconds, 3600)
 	minutes, seconds := bits.Div64(0, remainder, 60)
 	days, hours := bits.Div64(0, hours, 24)

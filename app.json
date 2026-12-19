@@ -30,12 +30,12 @@
             "required": false
         },
         "HASH_LENGTH": {
-            "description": "Custom hash length for generated URLs. The hash length must be greater than 5 and less than or equal to 32. Default to 6",
-            "value": "6",
+            "description": "Legacy hash length for generated URLs. The hash length must be between 8 and 32. Default to 12",
+            "value": "12",
             "required": false
         },
         "USE_SESSION_FILE": {
-            "description": "Use session files for worker client(s). This speeds up the worker bot startups. default to false",
+            "description": "Use session files for worker client(s). This speeds up the worker bot startups. default to true",
             "required": false
         },
         "USER_SESSION": {

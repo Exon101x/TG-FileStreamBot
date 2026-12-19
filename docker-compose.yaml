@@ -7,9 +7,19 @@ services:
     restart: always
     volumes:
       - ./logs:/app/logs
-      - ./fsb.env:/app/fsb.env
+      - ./sessions:/app/sessions
+      - ./fsb.env:/app/fsb.env:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
-      - "${PORT:-8038}:${PORT:-8038}"
+      # Host port comes from the shell or a Compose .env file, not fsb.env.
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      # Use the published host port in auto-generated HOST links.
+      HOST_PORT: "${PORT:-8080}"
     env_file:
       - path: ./fsb.env
         required: true

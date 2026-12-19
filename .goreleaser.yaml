@@ -60,6 +60,9 @@ archives:
       - goos: windows
         formats: ["zip"]
 
+sboms:
+  - artifacts: archive
+
 signs:
   - artifacts: checksum
     cmd: gpg2

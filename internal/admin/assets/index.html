@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FSB Admin</title>
+  <link rel="stylesheet" href="/admin/assets/style.css">
+</head>
+<body>
+  <header>
+    <h1>File Stream Bot Admin</h1>
+    <button id="logout" class="hidden">Log out</button>
+  </header>
+  <main>
+    <section id="login-view">
+      <h2>Login</h2>
+      <p>Send <code>/login</code> to the bot and enter the code here.</p>
+      <form id="login-form">
+        <input id="login-code" name="code" autocomplete="one-time-code" placeholder="Login code" required>
+        <button type="submit">Login</button>
+      </form>
+      <p id="login-error" class="error"></p>
+    </section>
+    <section id="app-view" class="hidden">
+      <nav>
+        <button data-page="overview">Overview</button>
+        <button data-page="links">Links</button>
+        <button data-page="users">Users</button>
+      </nav>
+      <div id="overview-page">
+        <h2>Overview</h2>
+        <div id="overview-cards" class="cards"></div>
+      </div>
+      <div id="links-page" class="hidden">
+        <h2>Links</h2>
+        <div class="filters">
+          <input id="link-search" placeholder="Search file or message ID">
+          <select id="link-status">
+            <option value="">All statuses</option>
+            <option value="active">Active</option>
+            <option value="expired">Expired</option>
+            <option value="revoked">Revoked</option>
+            <option value="exhausted">Exhausted</option>
+          </select>
+          <button id="link-refresh">Search</button>
+        </div>
+        <table>
+          <thead><tr><th>ID</th><th>File</th><th>Owner</th><th>Status</th><th>Downloads</th><th>Bytes</th><th>Actions</th></tr></thead>
+          <tbody id="links-body"></tbody>
+        </table>
+      </div>
+      <div id="users-page" class="hidden">
+        <h2>Users</h2>
+        <table>
+          <thead><tr><th>ID</th><th>Username</th><th>Role</th><th>Blocked</th><th>Daily links</th><th>Daily bytes</th><th>Actions</th></tr></thead>
+          <tbody id="users-body"></tbody>
+        </table>
+      </div>
+      <p id="app-error" class="error"></p>
+    </section>
+  </main>
+  <script src="/admin/assets/app.js"></script>
+</body>
+</html>
